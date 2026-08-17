@@ -1,0 +1,64 @@
+name: Build unsigned app
+
+# Builds an unsigned Hidden Bar.app and uploads it as an artifact, so the app can
+# be produced without a local Xcode install. The download is signed locally by
+# whoever installs it.
+
+on:
+  push:
+    branches:
+      - "fix/**"
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show toolchain
+        run: |
+          sw_vers
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i macos || true
+
+      - name: Build (Release, unsigned)
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "Hidden Bar.xcodeproj" \
+            -scheme "Hidden Bar" \
+            -configuration Release \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Locate product
+        id: product
+        run: |
+          APP=$(find build/Build/Products/Release -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then
+            echo "no .app produced" >&2
+            find build/Build/Products -maxdepth 3 >&2 || true
+            exit 1
+          fi
+          echo "Built: $APP"
+          /usr/libexec/PlistBuddy -c "Print CFBundleShortVersionString" "$APP/Contents/Info.plist" || true
+          echo "app_path=$APP" >> "$GITHUB_OUTPUT"
+
+      - name: Zip product
+        run: |
+          # ditto preserves the bundle structure and symlinks that a plain zip mangles.
+          ditto -c -k --sequesterRsrc --keepParent "${{ steps.product.outputs.app_path }}" HiddenBar-macos27.zip
+          ls -la HiddenBar-macos27.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: HiddenBar-macos27-unsigned
+          path: HiddenBar-macos27.zip
+          if-no-files-found: error
+          retention-days: 14

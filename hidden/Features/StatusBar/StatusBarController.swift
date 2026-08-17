@@ -107,6 +107,12 @@ class StatusBarController {
         setupAlwayHideStatusBar()
         setupHoverToExpandIfEnabled()
         NotificationCenter.default.addObserver(self, selector: #selector(handleScreenParametersChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        // On 27 the usable length depends on which display draws the bar, and that
+        // changes with the active app rather than with screen parameters. Only
+        // needed where the ceiling exists, so pre-27 keeps its old notification set.
+        if Self.isMacOS27OrLater {
+            NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(handleActiveDisplayMayHaveChanged), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
             self?.collapseMenuBar()
         }
@@ -117,6 +123,7 @@ class StatusBarController {
     
     deinit {
         NotificationCenter.default.removeObserver(self)
+        NSWorkspace.shared.notificationCenter.removeObserver(self)
         hoverDwellTimer?.invalidate()
         if let monitor = hoverMonitor {
             NSEvent.removeMonitor(monitor)
@@ -160,15 +167,72 @@ class StatusBarController {
         }
     }
 
+    // macOS 27 drops a status item outright once its length reaches half the width
+    // of the display currently drawing the menu bar (#360). Below that ceiling the
+    // item still displaces its neighbours exactly as it always did, so the fix is
+    // to stay under the ceiling rather than to replace the mechanism.
+    //
+    // Measured on 27.0 (26A5406e) against a 2560pt display, by sweeping the length
+    // and watching where the system placed a second, fixed status item:
+    //
+    //   length 24 -> 1264pt   neighbour tracks the separator 1:1  (honored)
+    //   length 1272pt         neighbour snaps back to its resting slot (dropped)
+    //
+    // Half of 2560 is 1280, so the last honored length sits 16pt under it. The
+    // 32pt margin below keeps a safety factor of two over that measurement.
+    //
+    // Deliberately NOT gated on #available: macOS 27 behaviour is selected at
+    // runtime so the project keeps building against pre-27 SDKs.
+    private static let isMacOS27OrLater = ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 27
+
+    // Distance kept below the per-display ceiling; see the measurement above.
+    private static let macOS27LengthMargin: CGFloat = 32
+
+    // The display whose menu bar is currently being laid out. NSScreen.main follows
+    // the active app's bar, which is the one the separator is placed on, so this is
+    // the screen whose ceiling actually applies.
+    private var activeScreenWidth: CGFloat {
+        (NSScreen.main ?? NSScreen.screens.first)?.frame.width ?? 1728
+    }
+
+    // Activating an app on the other display moves the bar the separator draws on,
+    // and with it the ceiling. Re-apply only when the computed length actually
+    // changes: this fires on every app switch, and re-applying unconditionally
+    // would relayout the bar each time.
+    @objc private func handleActiveDisplayMayHaveChanged() {
+        guard Self.isMacOS27OrLater else { return }
+        let wasCollapsed = isCollapsed
+        let previousLength = btnHiddenCollapseLength
+        updateCollapsedLengths()
+        guard wasCollapsed, btnHiddenCollapseLength != previousLength else { return }
+        btnSeparate.length = btnHiddenCollapseLength
+        if Preferences.areSeparatorsHidden {
+            btnAlwaysHidden?.length = btnAlwaysHiddenEnableExpandCollapseLength
+        }
+    }
+
     private func updateCollapsedLengths() {
-        // The menubar replicates across every attached display, so the collapse
-        // length must cover the WIDEST screen, not NSScreen.main (the focused one);
-        // sizing from a narrower screen leaks hidden icons on wider displays.
-        // frame.width, not visibleFrame: the menubar spans the full frame width.
-        let screenWidth = NSScreen.screens.map { $0.frame.width }.max() ?? 1728
-        // Keep collapse length bounded to avoid pathological layout/memory behavior;
-        // macOS enforces a hard 10,000pt maximum on NSStatusItem.length (PR #354).
-        let boundedCollapseLength = max(500, min(screenWidth * 2, 10_000))
+        let boundedCollapseLength: CGFloat
+        if Self.isMacOS27OrLater {
+            // One length is applied to the item on whichever bar draws it, and the
+            // ceiling is per display, so this tracks the ACTIVE screen and is
+            // re-applied when that screen changes. Sizing from the widest screen
+            // (the pre-27 rule) always overshoots; sizing from the narrowest one
+            // wastes coverage on wider displays and leaks icons there.
+            let ceiling = activeScreenWidth / 2 - Self.macOS27LengthMargin
+            // Floor well under any real ceiling: a pathologically narrow display
+            // must not push the length back over its own limit.
+            boundedCollapseLength = max(120, ceiling)
+        } else {
+            // The menubar replicates across every attached display, so the collapse
+            // length must cover the WIDEST screen, not NSScreen.main (the focused one);
+            // sizing from a narrower screen leaks hidden icons on wider displays.
+            // frame.width, not visibleFrame: the menubar spans the full frame width.
+            let screenWidth = NSScreen.screens.map { $0.frame.width }.max() ?? 1728
+            // Keep collapse length bounded to avoid pathological layout/memory behavior;
+            // macOS enforces a hard 10,000pt maximum on NSStatusItem.length (PR #354).
+            boundedCollapseLength = max(500, min(screenWidth * 2, 10_000))
+        }
         btnHiddenCollapseLength = boundedCollapseLength
         btnAlwaysHiddenEnableExpandCollapseLength = Preferences.alwaysHiddenSectionEnabled ? boundedCollapseLength : 0
     }
@@ -268,6 +332,9 @@ class StatusBarController {
             return
         }
 
+        // On 27 the ceiling belongs to the display collapsing right now, which may
+        // not be the one that was active when the length was last computed.
+        if Self.isMacOS27OrLater { updateCollapsedLengths() }
         btnSeparate.length = self.btnHiddenCollapseLength
         if let button = btnExpandCollapse.button {
             button.image = Assets.expandImage
